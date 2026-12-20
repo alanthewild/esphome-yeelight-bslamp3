@@ -1,0 +1,374 @@
+# Yeelight Bslamp3 (Bedside Lamp D2) - light, touch panel and knock
+#
+# Confirmed pin map (all active-high, unlike the Bedside Lamp 2):
+#   GPIO13 red    GPIO14 green    GPIO5 blue    GPIO12 warm white
+#   GPIO33 main LED power (colour and white)    GPIO4  extra enable for white
+#   GPIO21 SDA    GPIO19 SCL      GPIO16 touch panel event (toggles per event)
+#   I2C 0x50 touch panel          0x27 motion sensor, ID 0x13   GPIO23 its interrupt
+#
+# The motion sensor looks like a MiraMEMS DA21x, but without tap detection: its tap
+# registers do not hold a value. Knocks use its motion trigger, as the stock firmware did
+#
+# Panel event, 6 bytes: 07, power, left state, left pos, right state, right pos
+#   state: 0 idle, 1 touched, 2 held, 3 released     pos: 1 (back) to 7 (front)
+
+substitutions:
+  name: bslamp3
+  friendly_name: Bslamp3
+  # The LED driver ignores pulses shorter than about 0.6 us, so the minimum duty
+  # must rise with the frequency. If 9750 Hz is audible, use 19500Hz with 1.6%.
+  pwm_frequency: 9750Hz
+  pwm_min: 0.8%
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  comment: Yeelight Bslamp3 (Bedside Lamp D2) - light, touch, knock
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          std::array<uint8_t, 6> ev{};
+          if (id(touch_panel).read(ev.data(), ev.size()) == i2c::ERROR_OK) {
+            ESP_LOGI("touch", "Panel at boot: %02X %02X %02X %02X %02X %02X", ev[0], ev[1], ev[2], ev[3], ev[4], ev[5]);
+            id(last_event) = ev;
+          } else {
+            ESP_LOGW("touch", "Panel not answering at 0x50");
+          }
+      - script.execute: setup_knock
+
+esp32:
+  board: esp32doit-devkit-v1
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_FREERTOS_UNICORE: y      # single-core chip
+    advanced:
+      ignore_efuse_custom_mac: true   # BLOCK3 holds Xiaomi data, not a MAC
+      ignore_efuse_mac_crc: true      # factory MAC is right, its CRC is not
+
+logger:
+  level: DEBUG
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+api:
+  reboot_timeout: 0s
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    encryption:                       # uses the api key
+
+button:
+  - platform: restart
+    name: Restart
+
+sensor:
+  - platform: wifi_signal
+    name: Wi-Fi Signal
+    update_interval: 60s
+  - platform: uptime
+    name: Uptime
+
+# GPIO33 is on whenever any channel is lit; GPIO4 only when white is lit.
+power_supply:
+  - id: power_main
+    pin: GPIO33
+    enable_time: 1ms
+    keep_on_time: 1s
+  - id: power_white
+    pin: GPIO4
+    enable_time: 1ms
+    keep_on_time: 1s
+
+# PWM frequency and minimum are set at the top of the file.
+# Channels 0+1, 2+3 and 4+5 each share a hardware timer, so outputs in a pair must
+# use the same frequency. White is on 4 to have its own.
+# max_power is a cautious cap; raise it only after checking how warm the lamp gets.
+output:
+  - platform: ledc
+    id: output_red
+    channel: 0
+    pin: GPIO13
+    frequency: ${pwm_frequency}
+    power_supply: power_main
+    min_power: ${pwm_min}
+    max_power: 50%
+    zero_means_zero: true
+  - platform: ledc
+    id: output_green
+    channel: 1
+    pin: GPIO14
+    frequency: ${pwm_frequency}
+    power_supply: power_main
+    min_power: ${pwm_min}
+    max_power: 50%
+    zero_means_zero: true
+  - platform: ledc
+    id: output_blue
+    channel: 2
+    pin:
+      number: GPIO5
+      ignore_strapping_warning: true
+    frequency: ${pwm_frequency}
+    power_supply: power_main
+    min_power: ${pwm_min}
+    max_power: 50%
+    zero_means_zero: true
+  - platform: ledc
+    id: output_white
+    channel: 4
+    pin:
+      number: GPIO12
+      ignore_strapping_warning: true
+    frequency: ${pwm_frequency}
+    power_supply: power_main
+    min_power: ${pwm_min}
+    max_power: 50%
+    zero_means_zero: true
+  # White needs both power pins: this output switches GPIO4, then passes the
+  # level on to output_white, which switches GPIO33.
+  - platform: template
+    id: white_channel
+    type: float
+    power_supply: power_white
+    write_action:
+      - output.set_level:
+          id: output_white
+          level: !lambda return state;
+
+light:
+  - platform: rgbw
+    id: lamp
+    name: None                        # takes the device's friendly name
+    red: output_red
+    green: output_green
+    blue: output_blue
+    white: white_channel
+    color_interlock: true             # colour or white, never both
+    default_transition_length: 800ms
+    restore_mode: RESTORE_DEFAULT_OFF
+
+i2c:
+  id: panel_bus
+  sda: GPIO21
+  scl: GPIO19
+  scan: true
+
+i2c_device:
+  - id: touch_panel
+    i2c_id: panel_bus
+    address: 0x50
+  - id: motion_sensor
+    i2c_id: panel_bus
+    address: 0x27
+
+globals:
+  - id: last_event
+    type: std::array<uint8_t, 6>
+  - id: touch_active
+    type: bool
+    initial_value: "false"
+  - id: last_touch_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: knock_ready
+    type: bool
+    initial_value: "false"
+  - id: first_knock_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: last_toggle_ms
+    type: uint32_t
+    initial_value: "0"
+
+binary_sensor:
+  - platform: gpio
+    id: panel_event
+    internal: true
+    pin: GPIO16
+    on_state:
+      - script.execute: read_panel
+  # Goes high for 50 ms each time the motion sensor feels a knock.
+  - platform: gpio
+    id: motion_int
+    internal: true
+    pin: GPIO23
+    on_press:
+      - script.execute: handle_knock
+
+switch:
+  - platform: template
+    name: Knock Control
+    id: knock_enabled
+    icon: mdi:gesture-double-tap
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+number:
+  - platform: template
+    name: Knock Threshold             # lower = more sensitive; 5 matches the stock firmware
+    id: knock_threshold
+    icon: mdi:tune
+    entity_category: config
+    mode: slider
+    min_value: 1
+    max_value: 31
+    step: 1
+    initial_value: 10                 # fewer false triggers from bumps to the furniture
+    optimistic: true
+    restore_value: true
+    on_value:
+      - lambda: |-
+          if (id(knock_ready)) id(motion_sensor).write_byte(0x28, (uint8_t) (x * 8));
+
+interval:
+  # Retries only if the motion sensor did not answer at boot.
+  - interval: 30s
+    startup_delay: 30s
+    then:
+      - if:
+          condition:
+            lambda: return !id(knock_ready);
+          then:
+            - script.execute: setup_knock
+
+  # Safety net: while something is touched, keep reading so a release whose
+  # signal was missed is still seen.
+  - interval: 100ms
+    then:
+      - if:
+          condition:
+            lambda: return id(touch_active);
+          then:
+            - script.execute: read_panel
+
+script:
+  - id: read_panel
+    mode: single
+    then:
+      - lambda: |-
+          std::array<uint8_t, 6> ev{};
+          if (id(touch_panel).read(ev.data(), ev.size()) != i2c::ERROR_OK) {
+            ESP_LOGW("touch", "Panel read failed");
+            return;
+          }
+          if (ev == id(last_event)) return;
+          const auto prev = id(last_event);
+          id(last_event) = ev;
+          ESP_LOGD("touch", "Raw %02X %02X %02X %02X %02X %02X", ev[0], ev[1], ev[2], ev[3], ev[4], ev[5]);
+          if (ev[0] != 0x07) {
+            ESP_LOGW("touch", "Unexpected first byte, event ignored");
+            id(touch_active) = false;
+            return;
+          }
+          // A control is down in state 1 or 2; acting on both means a step still
+          // counts if its first report was missed.
+          auto down = [](uint8_t state) { return state == 1 || state == 2; };
+          id(touch_active) = down(ev[1]) || down(ev[2]) || down(ev[4]);
+          id(last_touch_ms) = millis();
+
+          if (down(ev[1]) && !down(prev[1])) {
+            ESP_LOGI("touch", "Power pressed");
+            id(lamp).toggle().perform();
+          }
+          if (down(ev[2]) && ev[3] >= 1 && ev[3] <= 7 && (!down(prev[2]) || prev[3] != ev[3])) {
+            ESP_LOGI("touch", "Left slider %u", ev[3]);
+            id(set_brightness).execute(ev[3]);
+          }
+          if (down(ev[4]) && ev[5] >= 1 && ev[5] <= 7 && (!down(prev[4]) || prev[5] != ev[5])) {
+            ESP_LOGI("touch", "Right slider %u", ev[5]);
+            id(set_colour).execute(ev[5]);
+          }
+
+  - id: set_brightness                # left slider
+    parameters:
+      pos: int
+    then:
+      - lambda: |-
+          static const float LEVELS[7] = {0.01f, 0.15f, 0.30f, 0.45f, 0.60f, 0.80f, 1.00f};
+          auto call = id(lamp).turn_on();
+          call.set_brightness(LEVELS[pos - 1]);
+          call.set_transition_length(200);
+          call.perform();
+
+  - id: set_colour                    # right slider
+    parameters:
+      pos: int
+    then:
+      - lambda: |-
+          // 1 = warm white, then red, orange, green, cyan, blue, magenta
+          static const float RGB[7][3] = {{0, 0, 0}, {1, 0, 0}, {1, 0.30f, 0}, {0, 1, 0}, {0, 1, 1}, {0, 0, 1}, {1, 0, 1}};
+          auto call = id(lamp).turn_on();
+          if (pos == 1) {
+            call.set_color_mode(light::ColorMode::WHITE);
+            call.set_white(1.0f);
+          } else {
+            call.set_color_mode(light::ColorMode::RGB);
+            call.set_color_brightness(1.0f);
+            call.set_rgb(RGB[pos - 1][0], RGB[pos - 1][1], RGB[pos - 1][2]);
+          }
+          call.set_transition_length(300);
+          call.perform();
+
+  - id: setup_knock
+    then:
+      - lambda: |-
+          auto *m = id(motion_sensor);
+          uint8_t chip = 0;
+          if (!m->read_byte(0x01, &chip)) {
+            ESP_LOGW("motion", "Motion sensor not answering at 0x27");
+            return;
+          }
+          if (chip != 0x13) ESP_LOGW("motion", "Unexpected sensor ID 0x%02X, trying anyway", chip);
+          const uint8_t threshold = (uint8_t) id(knock_threshold).state;
+          // Register sequence follows the stock firmware.
+          const bool ok = m->write_byte(0x0F, 0x00)   // +/-2 g, 14 bit
+                 && m->write_byte(0x11, 0x1E)         // normal mode, 500 Hz bandwidth
+                 && m->write_byte(0x10, 0x09)         // 500 Hz sampling (stock uses 125 Hz)
+                 && m->write_byte(0x7F, 0x83)
+                 && m->write_byte(0x7F, 0x69)
+                 && m->write_byte(0x7F, 0xBD)
+                 && m->write_byte(0x27, 0x00)         // trigger on the shortest movement
+                 && m->write_byte(0x28, threshold * 8) // stock value is 40
+                 && m->write_byte(0x21, 0x0D)         // hold the interrupt for 50 ms
+                 && m->write_byte(0x19, 0x04)         // motion to GPIO23
+                 && m->write_byte(0x16, 0x87);        // motion on, all axes
+          id(knock_ready) = ok;
+          if (ok) {
+            ESP_LOGI("motion", "Knock detection on, threshold %u", threshold);
+          } else {
+            ESP_LOGW("motion", "Knock setup failed");
+          }
+
+  - id: handle_knock
+    mode: single
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          // Ignore the bumps that come from using the panel, or from the last double knock.
+          if (now - id(last_touch_ms) < 1000 || now - id(last_toggle_ms) < 1000) {
+            id(first_knock_ms) = 0;
+            return;
+          }
+          const uint32_t gap = now - id(first_knock_ms);
+          if (id(first_knock_ms) == 0 || gap > 600) {
+            ESP_LOGD("motion", "Knock");
+            id(first_knock_ms) = now;
+            return;
+          }
+          if (gap < 120) return;                      // still ringing from the first knock
+          id(first_knock_ms) = 0;
+          id(last_toggle_ms) = now;
+          if (!id(knock_enabled).state) {
+            ESP_LOGD("motion", "Double knock ignored, Knock Control is off");
+            return;
+          }
+          ESP_LOGI("motion", "Double knock, %u ms apart", (unsigned) gap);
+          id(lamp).toggle().perform();
